@@ -7,6 +7,7 @@ import DenotTransformers.SymTransformer
 import Flags._
 import SymDenotations._
 import Symbols._
+import Types.Type
 import MegaPhase.MiniPhase
 import ast.tpd
 import dotty.tools.dotc.core.StdNames.str
@@ -22,27 +23,47 @@ class PruneInlineTraits extends MiniPhase with SymTransformer { thisTransform =>
     if isEraseable(sym) then 
       sym.copySymDenotation(initFlags = sym.flags | Deferred)
     else if sym.isInlineTrait then
-      val clsInfo = sym.asClass.classInfo
-      val clsInfo2 = clsInfo.derivedClassInfo(decls = 
-          clsInfo.decls.filteredScope(!isDeletable(_))
-      )
-      sym.copySymDenotation(initFlags = sym.flags | PureInterface | NoInits, info = clsInfo2)
+      sym.copySymDenotation(initFlags = sym.flags | PureInterface | NoInits, info = prunedInfo(sym))
+    else if isMemberClassOfInlineTrait(sym.symbol) then
+      // The original of a member class is left behind as an abstract skeleton that is extended by the copies
+      // in the inline receivers (see `Inlines.InlineParentTrait.inlinedClassDefs`)
+      val flags = if sym.is(Trait) then sym.flags else sym.flags | Abstract
+      sym.copySymDenotation(initFlags = flags, info = prunedInfo(sym))
     else sym
   }
 
+  private def prunedInfo(sym: SymDenotation)(using Context): Type =
+    val clsInfo = sym.asClass.classInfo
+    clsInfo.derivedClassInfo(decls = clsInfo.decls.filteredScope(!isDeletable(_)))
+
   override def transformTemplate(tree: Template)(using Context): Tree = 
     if !ctx.compilationUnit.hasSpecializations then tree 
-    else cpy.Template(tree)(body = tree.body.flatMap({
-      case stmt: ValDef if isEraseable(stmt.symbol) => Some(cpy.ValDef(stmt)(rhs = EmptyTree))
-      case stmt: DefDef if isEraseable(stmt.symbol) => Some(cpy.DefDef(stmt)(rhs = EmptyTree))
-      case stmt: (ValDef | DefDef) if isDeletable(stmt.symbol) => None
-      case stmt => Some(stmt)
-    }))
+    else
+      val inSkeleton = isMemberClassOfInlineTrait(ctx.owner.enclosingClass)
+      cpy.Template(tree)(body = tree.body.flatMap({
+        case stmt: ValDef if isEraseable(stmt.symbol) => Some(cpy.ValDef(stmt)(rhs = EmptyTree))
+        case stmt: DefDef if isEraseable(stmt.symbol) => Some(cpy.DefDef(stmt)(rhs = EmptyTree))
+        case stmt: (ValDef | DefDef) if isDeletable(stmt.symbol) => None
+        case stmt: MemberDef => Some(stmt)
+        case stmt if inSkeleton => None // initialization code of a skeleton is run by its copies
+        case stmt => Some(stmt)
+      }))
+
+  /** Is `sym` a class or trait defined (directly or indirectly) as a member of an inline trait? */
+  private def isMemberClassOfInlineTrait(sym: Symbol)(using Context): Boolean =
+    sym.isClass && !sym.isInlineTrait && !sym.is(Module) && {
+      val owner = sym.owner
+      owner.isInlineTrait || isMemberClassOfInlineTrait(owner)
+    }
+
+  /** Is `owner` an inline trait or a (nested) member class of one? */
+  private def isInlineTraitOrMemberClass(owner: Symbol)(using Context): Boolean =
+    owner.isInlineTrait || isMemberClassOfInlineTrait(owner)
 
   private def isEraseable(sym: SymDenotation)(using Context): Boolean =
     sym.exists
     && !sym.isType
-    && sym.owner.isInlineTrait
+    && isInlineTraitOrMemberClass(sym.owner)
     && !sym.isConstructor
     && !sym.is(Param)
     && !sym.is(ParamAccessor)
@@ -51,7 +72,7 @@ class PruneInlineTraits extends MiniPhase with SymTransformer { thisTransform =>
 
   private def isDeletable(sym: SymDenotation)(using Context): Boolean = 
     !sym.isType
-    && sym.owner.isInlineTrait
+    && isInlineTraitOrMemberClass(sym.owner)
     && (sym.is(Local) || (sym.is(Inline) && !sym.isRetainedInline)) // isRetainedInline not an issue while we block non-local privates as retainedBody is non local private.
     && !sym.is(Param)
     && !sym.is(ParamAccessor)

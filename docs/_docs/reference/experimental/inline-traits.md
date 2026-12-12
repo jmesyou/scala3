@@ -341,12 +341,14 @@ This problem is addressed via `Specialized` traits; see the accompanying documen
 | `val` / `var` Properties            | ✅                                           |
 | Non-local private members           | ❌                                           |
 | `type`s                             | ✅                                           |
-| Inner classes/traits                | ❌                                           |
+| Inner classes/traits                | ✳️✳️                                         |
 | Self types                          | ✅                                           |
 | Inheritance (of inline traits)      | ✳️                                           |
 | Opaque types                        | ✅                                           |
 
 ✳️ Only allowed by classes, inline traits, traits if the inline trait has no parameters
+
+✳️✳️ Member classes and traits are supported if they take no term parameters (type parameters are fine). Objects, enums and inline traits nested inside inline traits are not supported yet. See "Inner classes" below.
 
 ### Why can inline traits not be extended by traits if they take parameters?
 Consider:
@@ -409,7 +411,37 @@ trait D extends A[Int] // error: self type of D does not conform to that of A
 ```
 
 ### Inner classes
-While inline traits may not directly define inner classes, they may contain methods which define classes within their bodies.
+Inline traits may define member classes and traits, as long as these take no term parameters. Inline traits may also contain methods which define classes within their bodies.
+
+Member classes are handled like member methods. The inline receiver gets its own copy of every member class, specialized to the type arguments of the inline trait, and the copy extends the original. For example:
+
+```scala
+inline trait A[T]:
+    class Inner:
+        def foo(t: T): T = t
+    def make: Inner = new Inner
+
+class B extends A[Int]
+```
+is converted to:
+
+```scala
+inline trait A[T]:
+    abstract class Inner:   // abstract skeleton, no bodies or initializers
+        def foo(t: T): T
+    def make: Inner
+
+class B extends A[Int]:
+    override class Inner extends A[Int]#Inner:   // inlined copy
+        override def foo(t: Int): Int = t
+    override def make: Inner = new Inner         // `Inner` is the copy
+```
+
+- References to a member class through a prefix that is an instance of the inline receiver (`b.Inner` for `b: B`, `new b.Inner`, `Inner` inside `B`) refer to the copy. This happens in `postSpecializeInlineTraits`, together with the replacement of member references. In particular `new b.Inner` constructs the specialized class.
+- The copy extends the original, so a `b.Inner` can be used where `a.Inner` is expected, for `b: B` and `a: A[Int]` the same object. This is what allows methods of the inline receiver to override methods of the inline trait that return the member class, and it means that code that only knows `A[Int]` still works, with the usual boxing.
+- Like the other members of an inline trait, member classes are pruned in `pruneInlineTraits`. Their bodies and initializers are removed and what remains is an abstract skeleton (a pure interface for member traits). Therefore `new a.Inner` is not possible for `a: A[Int]`, only through an inline receiver.
+- Member classes may be nested to any depth and may refer to each other. 
+- Member classes may not take term parameters, and inline traits may not define objects (and thus enums) or other inline traits.
 
 ## Processing of inline traits in the compiler
 Inline traits in user code are inlined in the phase `specializeInlineTraits`. 

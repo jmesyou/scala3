@@ -306,17 +306,12 @@ object Inlines:
       updatedFlags &~= PureInterface
     updatedFlags
 
-  private def checkInnerClasses(tmpl: Template)(using Context) = 
-    tmpl.body.foreach { 
-      // If we want to add these back, some work was done on this in the original Master Thesis
-      // (https://infoscience.epfl.ch/server/api/core/bitstreams/9413f583-46bc-4106-b994-0be32f20eeba/content)
-      case innerClass: TypeDef if innerClass.symbol.isClass => report.error("Inline traits may not define inner classes or traits.", innerClass.srcPos)
-      case _ =>
-    }
-
   def checkAndTransformInlineTrait(inlineTrait: TypeDef)(using Context): TypeDef =
     val tpd.TypeDef(_, tmpl: Template) = inlineTrait: @unchecked
-    checkInnerClasses(tmpl)
+    tmpl.body.foreach:
+      case member: MemberDef if member.symbol.is(Module) =>
+        report.error("Implementation restriction: inline traits may not define objects or enums.", member.srcPos)
+      case _ =>
     val body1 = tmpl.body.flatMap {
       case member: MemberDef =>
         List(member)
@@ -951,16 +946,21 @@ object Inlines:
 
     def expandDefs(overriddenDecls: Set[Symbol]): List[Tree] =
       paramValues.putParameterValues(parent)
-      val stats = Inlines.defsToInline(parentSym)
+      val (classStats, stats) = Inlines.defsToInline(parentSym)
                          .filterNot(stat => overriddenDecls.contains(stat.symbol) && stat.symbol.is(Deferred))
-                         .filterNot(stat => stat.isDef && stat.symbol.isClass) // Inline traits may not define inner classes; error elsewhere but skip now for best effort error msgs
+                         .filterNot(stat => stat.isDef && stat.symbol.is(Module)) // Objects are not supported; error elsewhere but skip now for best effort error msgs
+                         .partition(stat => stat.isDef && stat.symbol.isClass)
+
+      // Member classes and traits must be copied first, so that references to them from the
+      // other members can be redirected to the copies (see `substFrom`/`substTo`).
+      val inlinedClasses = inlinedClassDefs(classStats.asInstanceOf[List[TypeDef]])
 
       val stats1 = stats.map{  // Private symbols must be entered before the RHSs are inlined
         case member: MemberDef => Left((member, inlinedSym(member.symbol, overriddenDecls)))
         case stat => Right(stat)
       }
       ctx.owner.info = ctx.owner.asClass.classInfo.integrateOpaqueMembers
-      stats1.map{
+      inlinedClasses ::: stats1.map{
         case Left((tree, inlinedSym)) => expandStat(tree, inlinedSym)
         case Right(tree) => inlinedRhs(tree)
       }
@@ -992,6 +992,9 @@ object Inlines:
       override def apply(tree: Tree) = super.apply(tree) match {
         case tree: This if tree.symbol == parentSym =>
           Inlined(EmptyTree, Nil, childThisTree).withSpan(parent.span)
+        case tree: This if inlinedClassSymbolMap.get(tree.symbol).exists(_.isClass) =>
+          // `this` in the body of a copied member class
+          This(inlinedClassSymbolMap(tree.symbol).asClass).withSpan(parent.span)
         case tree: This =>
           tree.tpe match {
             case thisTpe: ThisType if thisTpe.cls.isInlineTrait =>
@@ -1041,6 +1044,171 @@ object Inlines:
 
     extension (sym: Symbol)
       private def isTermParamAccessor: Boolean = !sym.isType && sym.is(ParamAccessor)
+
+    /** Maps the symbols of member classes of the inline trait (and of their members and constructors)
+     *  to the symbols of their copies in the inline receiver.
+     */
+    private val inlinedClassSymbolMap: mutable.LinkedHashMap[Symbol, Symbol] = mutable.LinkedHashMap.empty
+
+    override protected def substFrom: List[Symbol] = inlinedClassSymbolMap.keys.toList
+    override protected def substTo: List[Symbol] = inlinedClassSymbolMap.values.toList
+
+    /** Copy the member classes and traits `classDefs` of the inline trait into the inline receiver.
+     *
+     *  Like the methods of an inline trait, the copy of a member class overrides the original, which stays
+     *  behind in the (pruned) inline trait. So the copy extends the original class, with its type
+     *  parameters and `this` references specialized to the inline receiver.
+     *
+     *  The copies are made in two steps: first the classes without their bodies, so that the symbols of all
+     *  copies exist (including constructors and members), and only then their bodies. The latter may refer
+     *  to the former, and to each other.
+     */
+    private def inlinedClassDefs(classDefs: List[TypeDef])(using Context): List[Tree] =
+      if classDefs.isEmpty then Nil
+      else
+        val skeletons = copySkeletons(classDefs, parentSym, ctx.owner)
+        // The signatures of the copies may refer to the other copies, which did not exist yet when they were made
+        val (from, to) = (substFrom, substTo)
+        for copy <- to if !copy.isClass do copy.info = copy.info.substSym(from, to)
+        skeletons.zip(classDefs).map: (skeleton, original) =>
+          val cls = skeleton.symbol
+          assert(cls.owner == ctx.owner, i"${cls.owner} != ${ctx.owner}")
+          cls.entered
+          linkToOriginal(withBodies(skeleton, original), original, childThisType)
+
+    /** Copies of `classDefs` without bodies, owned by `newOwner` instead of `oldOwner`, including their member classes. */
+    private def copySkeletons(classDefs: List[TypeDef], oldOwner: Symbol, newOwner: Symbol)(using Context): List[TypeDef] =
+      if classDefs.isEmpty then Nil
+      else
+        val block = Block(classDefs.map(withoutBodies), unitLiteral).changeOwner(oldOwner, newOwner)
+        val copies = inlinedRhs(block)(using ctx.withOwner(newOwner)) match
+          case Inlined(_, _, Block(copies, _)) => copies.asInstanceOf[List[TypeDef]]
+          case Block(copies, _) => copies.asInstanceOf[List[TypeDef]]
+          case other => throw AssertionError(i"unexpected expansion of member classes: $other")
+        assert(copies.length == classDefs.length)
+        copies.zip(classDefs).map: (copy, original) =>
+          registerClassCopy(copy, original)
+          val nestedOriginals = memberClasses(original)
+          // Member classes need to be copied separately, as only then the owner of their symbols changes.
+          val nested = copySkeletons(nestedOriginals, original.symbol, copy.symbol)(using ctx.withOwner(copy.symbol))
+          // The scope of the copy was cloned from the original. Drop the declarations that were not copied
+          // with the class, in particular its member classes, which are copied separately.
+          val defined = (copy.rhs match { case tmpl: Template => tmpl.constr.symbol :: tmpl.body.map(_.symbol) case _ => Nil }).toSet
+          val decls = copy.symbol.asClass.info.decls.openForMutations
+          decls.toList.foreach(decl => if !decl.is(TypeParam) && !defined.contains(decl) then decls.unlink(decl))
+          nested.foreach(n => decls.enter(n.symbol))
+          copy.rhs match
+            case tmpl: Template => cpy.TypeDef(copy)(rhs = cpy.Template(tmpl)(body = tmpl.body ::: nested))
+            case _ => copy
+
+    private def memberClasses(cdef: TypeDef): List[TypeDef] = cdef.rhs match
+      case tmpl: Template => tmpl.body.collect { case stat: TypeDef if stat.symbol.isClass => stat }
+      case _ => Nil
+
+    private def withoutBodies(cdef: TypeDef)(using Context): TypeDef = cdef.rhs match
+      case tmpl: Template =>
+        val body1 = tmpl.body.flatMap:
+          case stat: ValDef => Some(cpy.ValDef(stat)(rhs = EmptyTree))
+          case stat: DefDef => Some(cpy.DefDef(stat)(rhs = EmptyTree))
+          case stat: TypeDef if stat.symbol.isClass => None // copied separately, see `copySkeletons`
+          case stat: MemberDef => Some(stat)
+          case _ => None // initialization code is added back by `withBodies`
+        cpy.TypeDef(cdef)(rhs = cpy.Template(tmpl)(body = body1))
+      case _ => cdef
+
+    /** The body of the copy `copy` of `original`, inlined from `original` */
+    private def withBodies(copy: TypeDef, original: TypeDef)(using Context): TypeDef =
+      (copy.rhs, original.rhs) match
+        case (ctmpl: Template, otmpl: Template) =>
+          def isClass(stat: Tree) = stat.isInstanceOf[TypeDef] && stat.symbol.isClass
+          val copiedMembers = ctmpl.body.filter(stat => stat.isInstanceOf[MemberDef] && !isClass(stat)).iterator
+          val body1 = otmpl.body.map:
+            case orig: TypeDef if orig.symbol.isClass =>
+              val nested = ctmpl.body.collectFirst:
+                case copied: TypeDef if inlinedClassSymbolMap.get(orig.symbol).contains(copied.symbol) => copied
+              withBodies(nested.get, orig)
+            case orig: MemberDef =>
+              (copiedMembers.next(), orig) match
+                case (copied: ValDef, orig: ValDef) => inlinedValDef(orig, copied.symbol)
+                case (copied: DefDef, orig: DefDef) => inlinedDefDef(orig, copied.symbol)
+                case (copied: TypeDef, orig: TypeDef) => inlinedTypeDef(orig, copied.symbol)
+                case (copied, _) => copied
+            case stat =>
+              val oldDummy = otmpl.symbol
+              val newDummy = ctmpl.symbol
+              inlinedRhs(stat.changeOwner(oldDummy, newDummy))(using ctx.withOwner(newDummy))
+          cpy.TypeDef(copy)(rhs = cpy.Template(ctmpl)(body = body1))
+        case _ => copy
+
+    /** Record that `copy` is the copy of the class `original` (and likewise for their members). */
+    private def registerClassCopy(copy: Tree, original: Tree): Unit =
+      (original, copy) match
+        case (original: TypeDef, copy: TypeDef) if original.symbol.isClass =>
+          val (origCls, copyCls) = (original.symbol, copy.symbol)
+          inlinedClassSymbolMap(origCls) = copyCls
+          copyCls.setFlag(Synthetic | Override)
+          copyCls.coord = spanCoord(parent.span)
+          ctx.inlineTraitState.registerInlineOrigin(copyCls, origCls)
+          (original.rhs, copy.rhs) match
+            case (otmpl: Template, ctmpl: Template) =>
+              // Take the constructor from the tree, the declarations of the class may still contain the original.
+              inlinedClassSymbolMap(otmpl.constr.symbol) = ctmpl.constr.symbol
+              ctmpl.constr.symbol.coord = spanCoord(parent.span)
+              fixConstructorResultType(ctmpl.constr.symbol, copyCls.asClass)
+              ctx.inlineTraitState.registerInlineOrigin(ctmpl.constr.symbol, otmpl.constr.symbol)
+              def isMember(stat: Tree) = stat.isInstanceOf[MemberDef] && !(stat.isInstanceOf[TypeDef] && stat.symbol.isClass)
+              val omembers = otmpl.body.filter(isMember)
+              val cmembers = ctmpl.body.filter(isMember)
+              assert(omembers.length == cmembers.length)
+              cmembers.lazyZip(omembers).foreach(registerClassCopy)
+            case _ =>
+        case (original: MemberDef, copy: MemberDef) =>
+          inlinedClassSymbolMap(original.symbol) = copy.symbol
+          copy.symbol.coord = spanCoord(parent.span)
+          ctx.inlineTraitState.registerInlineOrigin(copy.symbol, original.symbol)
+          // Like inlined methods, members of copied classes override the members of the original class.
+          if !copy.symbol.is(ParamAccessor) && !copy.symbol.is(TypeParam) then copy.symbol.setFlag(Override | Synthetic)
+        case _ =>
+
+    /** The result type of the constructor of a copied class still refers to the original class */
+    private def fixConstructorResultType(ctor: Symbol, cls: ClassSymbol)(using Context): Unit =
+      val resultType = cls.typeRef.appliedTo(cls.typeParams.map(_.typeRef))
+      def withResult(tpe: Type): Type = tpe match
+        case mt: MethodType => mt.derivedLambdaType(mt.paramNames, mt.paramInfos, withResult(mt.resultType))
+        case pt: PolyType => pt.derivedLambdaType(pt.paramNames, pt.paramInfos, withResult(pt.resType))
+        case _ => resultType
+      ctor.info = withResult(ctor.info)
+
+    /** Make the class `copy` extend the class `original`, as seen from `prefix`, and do the same
+     *  for the member classes of `copy`.
+     */
+    private def linkToOriginal(copy: TypeDef, original: TypeDef, prefix: Type)(using Context): TypeDef =
+      val cls = copy.symbol.asClass
+      val originalCls = original.symbol.asClass
+      val tmpl = copy.rhs.asInstanceOf[Template]
+
+      val originalParent: Type = TypeRef(prefix, originalCls).appliedTo(cls.typeParams.map(_.typeRef))
+      val info = cls.classInfo
+      val oldParents = info.declaredParents
+      val newParents =
+        if cls.is(Trait) then oldParents.head :: originalParent :: oldParents.tail
+        else originalParent :: oldParents.tail
+      cls.info = info.derivedClassInfo(declaredParents = newParents)
+
+      val newParentTrees =
+        if cls.is(Trait) then
+          tmpl.parents.head :: TypeTree(originalParent).withSpan(parent.span) :: tmpl.parents.tail
+        else
+          New(originalParent, originalCls.primaryConstructor.asTerm, Nil).withSpan(parent.span) :: tmpl.parents.tail
+
+      val originalMembers = original.rhs.asInstanceOf[Template].body.collect { case cdef: TypeDef if cdef.symbol.isClass => cdef }
+      val body1 = tmpl.body.map:
+        case nested: TypeDef if nested.symbol.isClass =>
+          originalMembers.find(o => inlinedClassSymbolMap.get(o.symbol).contains(nested.symbol)) match
+            case Some(o) => linkToOriginal(nested, o, cls.thisType)
+            case None => nested
+        case stat => stat
+      cpy.TypeDef(copy)(rhs = cpy.Template(tmpl)(parents = newParentTrees, body = body1).withSpan(parent.span)).withSpan(parent.span)
 
     private def expandStat(stat: tpd.Tree, inlinedSym: Symbol)(using Context): tpd.Tree = stat match
       case stat: ValDef =>

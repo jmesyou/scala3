@@ -446,7 +446,7 @@ object RefChecks {
      * of class `clazz` are met.
      */
     def checkOverride(member: Symbol, other: Symbol): Unit =
-      def isInlinedFromInlineTrait = other.owner.isAllOf(InlineTrait) && member.is(Synthetic)
+      def isInlinedFromInlineTrait = other.ownersIterator.exists(_.isAllOf(InlineTrait)) && member.is(Synthetic)
 
       def memberType(self: Type) =
         if (member.isClass) TypeAlias(member.typeRef.etaExpand)
@@ -576,15 +576,16 @@ object RefChecks {
         overrideTargetNameError()
       else if !isOverrideAccessOK then
         overrideAccessError()
-      else if (other.isClass)
+      else if (other.isClass && !isInlinedFromInlineTrait)
         // direct overrides were already checked on completion (see Checking.chckWellFormed)
         // the test here catches indirect overriddes between two inherited base types.
+        // Copies of member classes of an inline trait in an inline receiver are exempt.
         overrideError("cannot be used here - class definitions cannot be overridden")
       else if (other.isOpaqueAlias && !isInlinedFromInlineTrait)
         // direct overrides were already checked on completion (see Checking.chckWellFormed)
         // the test here catches indirect overriddes between two inherited base types.
         overrideError("cannot be used here - opaque type aliases cannot be overridden")
-      else if (!other.is(Deferred) && member.isClass)
+      else if (!other.is(Deferred) && member.isClass && !isInlinedFromInlineTrait)
         overrideError("cannot be used here - classes can only override abstract types")
       else if (other.isEffectivelyFinal && !isInlinedFromInlineTrait) then // (1.2)
         overrideError(i"cannot override final member ${other.showLocated}")
@@ -657,7 +658,8 @@ object RefChecks {
         overrideError("is not inline, cannot implement an inline method")
       else if (other.isScala2Macro && !member.isScala2Macro) // (1.11)
         overrideError("cannot be used here - only Scala-2 macros can override Scala-2 macros")
-      else if !compatTypes(memberTp, otherTp)
+      else if !(member.isClass && isInlinedFromInlineTrait) // copies of member classes extend the original by construction
+           && !compatTypes(memberTp, otherTp)
            && !member.is(Tracked)
            	// Tracked members need to be excluded since they are abstract type members with
            	// singleton types. Concrete overrides usually have a wider type.

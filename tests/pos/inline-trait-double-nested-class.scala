@@ -1,6 +1,6 @@
 //> using options -language:experimental.inlineTraits
 inline trait A:
-  sealed class InnerA: // error: Inline traits may not define inner classes or traits.
+  sealed class InnerA:
       sealed class InnerInnerA:
         val x = 1
 

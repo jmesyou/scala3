@@ -1,6 +1,6 @@
 //> using options -language:experimental.inlineTraits
 inline trait A:
-    class InnerA: // error: Inline traits may not define inner classes or traits.
+    class InnerA:
         val x = 10
 
 class B extends A:

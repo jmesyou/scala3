@@ -1,6 +1,6 @@
 //> using options -language:experimental.inlineTraits
 inline trait A:
-  class Inner extends Trait[Int]: // error: Inline traits may not define inner classes or traits.
+  class Inner extends Trait[Int]:
     val x = 1
 
 inline trait Trait[T]:

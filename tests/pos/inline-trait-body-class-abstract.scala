@@ -1,5 +1,6 @@
+//> using options -language:experimental.inlineTraits
 inline trait A:
-  class InnerA:
+  abstract class InnerA:
     def foo(): Int
     def bar = foo() + 1
 

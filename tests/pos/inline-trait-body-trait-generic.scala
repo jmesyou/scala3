@@ -1,3 +1,4 @@
+//> using options -language:experimental.inlineTraits
 inline trait A[T]:
   trait InnerA[U]:
     def x: (T, U) = ???
